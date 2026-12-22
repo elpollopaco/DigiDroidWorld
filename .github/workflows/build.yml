@@ -20,7 +20,7 @@ env:
   #   Digimon World (Japan): .iso
   DISC_FOLDER: "/storage/emulated/0/Games"
   # Versión de la app: 1.0, 1.1, 1.2, ... (cámbiala en cada actualización)
-  APP_VERSION: "1.2"
+  APP_VERSION: "1.0"
   # =========================================================================
 
 jobs:
@@ -193,6 +193,8 @@ jobs:
           import java.security.MessageDigest
           import java.util.concurrent.Executors
           import kotlin.math.abs
+          import kotlin.math.hypot
+          import kotlin.math.max
 
           // El valor lo pone el workflow desde DISC_FOLDER (arriba en build.yml).
           const val DISC_FOLDER = "__DISC_FOLDER__"
@@ -208,6 +210,55 @@ jobs:
           const val TAM_DEFECTO = 100 // % tamaño de controles
           const val OPA_DEFECTO = 30  // % opacidad de controles
           const val IDIOMA_DEFECTO = "en" // "en" = inglés, "es" = español
+
+          // Botones de PlayStation (ids propios)
+          const val PS_CRUZ = 0
+          const val PS_CIRCULO = 1
+          const val PS_CUADRADO = 2
+          const val PS_TRIANGULO = 3
+          const val PS_L1 = 4
+          const val PS_L2 = 5
+          const val PS_R1 = 6
+          const val PS_R2 = 7
+          const val PS_START = 8
+          const val PS_SELECT = 9
+          val PS_IDS = intArrayOf(
+              PS_CRUZ, PS_CIRCULO, PS_CUADRADO, PS_TRIANGULO,
+              PS_L1, PS_L2, PS_R1, PS_R2, PS_START, PS_SELECT
+          )
+
+          // Tecla Android que se envía a LibretroDroid para activar cada botón de PS1.
+          // LibretroDroid usa el nombre del botón del RetroPad: B = Cruz, A = Círculo,
+          // Y = Cuadrado, X = Triángulo. Si algún botón saliera cambiado, se corrige solo aquí.
+          val SALIDA = intArrayOf(
+              KeyEvent.KEYCODE_BUTTON_B, // Cruz
+              KeyEvent.KEYCODE_BUTTON_A, // Círculo
+              KeyEvent.KEYCODE_BUTTON_Y, // Cuadrado
+              KeyEvent.KEYCODE_BUTTON_X, // Triángulo
+              KeyEvent.KEYCODE_BUTTON_L1,
+              KeyEvent.KEYCODE_BUTTON_L2,
+              KeyEvent.KEYCODE_BUTTON_R1,
+              KeyEvent.KEYCODE_BUTTON_R2,
+              KeyEvent.KEYCODE_BUTTON_START,
+              KeyEvent.KEYCODE_BUTTON_SELECT
+          )
+
+          // Tecla física predeterminada de un gamepad estándar (A abajo = Cruz, B derecha = Círculo...)
+          val TECLA_DEFECTO = intArrayOf(
+              KeyEvent.KEYCODE_BUTTON_A,
+              KeyEvent.KEYCODE_BUTTON_B,
+              KeyEvent.KEYCODE_BUTTON_X,
+              KeyEvent.KEYCODE_BUTTON_Y,
+              KeyEvent.KEYCODE_BUTTON_L1,
+              KeyEvent.KEYCODE_BUTTON_L2,
+              KeyEvent.KEYCODE_BUTTON_R1,
+              KeyEvent.KEYCODE_BUTTON_R2,
+              KeyEvent.KEYCODE_BUTTON_START,
+              KeyEvent.KEYCODE_BUTTON_SELECT
+          )
+
+          // Id para guardar la posición del joystick táctil
+          const val ID_JOY = 100000
 
           class Ajustes(ctx: Context) {
               private val p = ctx.getSharedPreferences("ajustes", Context.MODE_PRIVATE)
@@ -232,17 +283,32 @@ jobs:
                   get() = p.getBoolean("gamepad", false)
                   set(v) { p.edit().putBoolean("gamepad", v).apply() }
 
+              var movimiento: Int // 0 = flechas, 1 = joystick
+                  get() = p.getInt("mov", 0)
+                  set(v) { p.edit().putInt("mov", v).apply() }
+
+              fun teclaMapa(ps: Int): Int = p.getInt("map" + ps, TECLA_DEFECTO[ps])
+              fun ponerMapa(ps: Int, tecla: Int) { p.edit().putInt("map" + ps, tecla).apply() }
+              fun restablecerMapa() {
+                  val ed = p.edit()
+                  for (id in PS_IDS) ed.remove("map" + id)
+                  ed.apply()
+              }
+
               fun dx(id: Int): Int = p.getInt("dx" + id, 0)
               fun dy(id: Int): Int = p.getInt("dy" + id, 0)
               fun mover(id: Int, dx: Int, dy: Int) {
                   p.edit().putInt("dx" + id, dx).putInt("dy" + id, dy).apply()
               }
 
-              // Restablece resolución y controles. El idioma y el modo gamepad se conservan.
+              // Restablece resolución y controles. El idioma, el modo gamepad y el mapeo se conservan.
               fun restablecer() {
                   val actual = idioma
                   val gp = modoGamepad
-                  p.edit().clear().putString("idioma", actual).putBoolean("gamepad", gp).apply()
+                  val mapas = IntArray(PS_IDS.size) { teclaMapa(PS_IDS[it]) }
+                  val ed = p.edit().clear().putString("idioma", actual).putBoolean("gamepad", gp)
+                  for (i in PS_IDS.indices) ed.putInt("map" + PS_IDS[i], mapas[i])
+                  ed.apply()
               }
           }
 
@@ -250,6 +316,7 @@ jobs:
               context: Context,
               private val label: String,
               val keyCode: Int,
+              private val idPos: Int,
               private val ajustes: Ajustes,
               private val send: (Int, Int) -> Unit,
               private val round: Boolean,
@@ -333,7 +400,141 @@ jobs:
                       }
                       MotionEvent.ACTION_UP -> {
                           val d = resources.displayMetrics.density
-                          ajustes.mover(keyCode, (translationX / d).toInt(), (translationY / d).toInt())
+                          ajustes.mover(idPos, (translationX / d).toInt(), (translationY / d).toInt())
+                      }
+                  }
+                  return true
+              }
+          }
+
+          // Joystick táctil: convierte el arrastre en pulsaciones de la cruceta (8 direcciones)
+          class JoystickView(
+              context: Context,
+              private val ajustes: Ajustes,
+              private val send: (Int, Int) -> Unit
+          ) : View(context) {
+              var editMode = false
+              private val pintura = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE }
+              private val borde = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                  color = Color.YELLOW
+                  style = Paint.Style.STROKE
+                  strokeWidth = 4f
+              }
+              private val teclas = intArrayOf(
+                  KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN,
+                  KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT
+              )
+              private val dir = BooleanArray(4)
+              private var kx = 0f
+              private var ky = 0f
+              private var activo = false
+              private var ox = 0f
+              private var oy = 0f
+              private var tx0 = 0f
+              private var ty0 = 0f
+
+              private fun centroX(): Float = left + translationX + width / 2f
+              private fun centroY(): Float = top + translationY + height / 2f
+
+              fun contiene(x: Float, y: Float): Boolean {
+                  val r = minOf(width, height) / 2f * 1.15f
+                  val dx = x - centroX()
+                  val dy = y - centroY()
+                  return dx * dx + dy * dy <= r * r
+              }
+
+              // El dedo está en (x, y), coordenadas de la capa
+              fun mover(x: Float, y: Float) {
+                  activo = true
+                  val r = minOf(width, height) / 2f
+                  val dx = x - centroX()
+                  val dy = y - centroY()
+                  val dist = hypot(dx, dy)
+                  val tope = r * 0.55f
+                  if (dist > tope && dist > 0f) {
+                      kx = dx / dist * tope
+                      ky = dy / dist * tope
+                  } else {
+                      kx = dx
+                      ky = dy
+                  }
+                  var arr = false
+                  var aba = false
+                  var izq = false
+                  var der = false
+                  if (dist > r * 0.28f) {
+                      val ax = abs(dx)
+                      val ay = abs(dy)
+                      if (ax > ay * 0.4142f) {
+                          if (dx < 0) izq = true else der = true
+                      }
+                      if (ay > ax * 0.4142f) {
+                          if (dy < 0) arr = true else aba = true
+                      }
+                  }
+                  poner(0, arr)
+                  poner(1, aba)
+                  poner(2, izq)
+                  poner(3, der)
+                  invalidate()
+              }
+
+              fun soltar() {
+                  activo = false
+                  kx = 0f
+                  ky = 0f
+                  for (i in 0 until 4) poner(i, false)
+                  invalidate()
+              }
+
+              private fun poner(i: Int, estado: Boolean) {
+                  if (dir[i] == estado) return
+                  dir[i] = estado
+                  send(if (estado) KeyEvent.ACTION_DOWN else KeyEvent.ACTION_UP, teclas[i])
+              }
+
+              override fun onDraw(c: Canvas) {
+                  val base = ajustes.opacidad * 255 / 100
+                  val w = width.toFloat()
+                  val h = height.toFloat()
+                  val r = minOf(w, h) / 2f
+                  pintura.style = Paint.Style.FILL
+                  pintura.alpha = base / 2
+                  c.drawCircle(w / 2, h / 2, r - 3f, pintura)
+                  pintura.style = Paint.Style.STROKE
+                  pintura.strokeWidth = 3f
+                  pintura.alpha = minOf(255, base + 80)
+                  c.drawCircle(w / 2, h / 2, r - 3f, pintura)
+                  pintura.style = Paint.Style.FILL
+                  pintura.alpha = if (activo) minOf(255, base + 140) else minOf(255, base + 60)
+                  c.drawCircle(w / 2 + kx, h / 2 + ky, r * 0.38f, pintura)
+                  if (editMode) c.drawCircle(w / 2, h / 2, r - 3f, borde)
+              }
+
+              // Solo en modo edición (arrastrar). En juego los toques los gestiona CapaControles.
+              override fun onTouchEvent(e: MotionEvent): Boolean {
+                  if (!editMode) return false
+                  when (e.actionMasked) {
+                      MotionEvent.ACTION_DOWN -> {
+                          ox = e.rawX
+                          oy = e.rawY
+                          tx0 = translationX
+                          ty0 = translationY
+                      }
+                      MotionEvent.ACTION_MOVE -> {
+                          var nx = tx0 + (e.rawX - ox)
+                          var ny = ty0 + (e.rawY - oy)
+                          val pv = parent as? View
+                          if (pv != null) {
+                              nx = nx.coerceIn(-left.toFloat(), (pv.width - width - left).toFloat())
+                              ny = ny.coerceIn(-top.toFloat(), (pv.height - height - top).toFloat())
+                          }
+                          translationX = nx
+                          translationY = ny
+                      }
+                      MotionEvent.ACTION_UP -> {
+                          val d = resources.displayMetrics.density
+                          ajustes.mover(ID_JOY, (translationX / d).toInt(), (translationY / d).toInt())
                       }
                   }
                   return true
@@ -342,12 +543,15 @@ jobs:
 
           // Capa que sigue cada dedo: al deslizar de un botón a otro suelta el anterior y pulsa el nuevo.
           // Un mismo dedo puede pulsar dos botones a la vez si toca donde se solapan (diagonales).
+          // Si hay joystick, el dedo que empieza sobre él lo controla hasta que lo levantes.
           class CapaControles(context: Context) : FrameLayout(context) {
               var edicion: Boolean = false
                   set(v) {
                       if (v) soltarTodos()
                       field = v
                   }
+              var joystick: JoystickView? = null
+              private var punteroJoy = -1
               private val punteros = HashMap<Int, Set<PadButton>>()
               private val conteo = HashMap<PadButton, Int>()
 
@@ -356,15 +560,35 @@ jobs:
                   when (ev.actionMasked) {
                       MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
                           val i = ev.actionIndex
-                          actualizar(ev.getPointerId(i), ev.getX(i), ev.getY(i), true)
+                          val id = ev.getPointerId(i)
+                          val x = ev.getX(i)
+                          val y = ev.getY(i)
+                          val j = joystick
+                          if (j != null && punteroJoy == -1 && j.contiene(x, y)) {
+                              punteroJoy = id
+                              j.mover(x, y)
+                          } else {
+                              actualizar(id, x, y, true)
+                          }
                       }
                       MotionEvent.ACTION_MOVE -> {
                           for (i in 0 until ev.pointerCount) {
-                              actualizar(ev.getPointerId(i), ev.getX(i), ev.getY(i), false)
+                              val id = ev.getPointerId(i)
+                              if (id == punteroJoy) {
+                                  joystick?.mover(ev.getX(i), ev.getY(i))
+                              } else {
+                                  actualizar(id, ev.getX(i), ev.getY(i), false)
+                              }
                           }
                       }
                       MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> {
-                          soltar(ev.getPointerId(ev.actionIndex))
+                          val id = ev.getPointerId(ev.actionIndex)
+                          if (id == punteroJoy) {
+                              joystick?.soltar()
+                              punteroJoy = -1
+                          } else {
+                              soltar(id)
+                          }
                       }
                       MotionEvent.ACTION_CANCEL -> soltarTodos()
                   }
@@ -415,15 +639,22 @@ jobs:
                   for (b in conteo.keys.toList()) b.presionar(false)
                   conteo.clear()
                   punteros.clear()
+                  joystick?.soltar()
+                  punteroJoy = -1
               }
           }
 
           private class Def(
-              val label: String, val key: Int, val w: Int, val h: Int, val g: Int,
+              val label: String, val key: Int, val id: Int, val w: Int, val h: Int, val g: Int,
               val l: Int, val t: Int, val r: Int, val b: Int, val round: Boolean, val hit: Float
           )
 
+          private fun esFlecha(k: Int): Boolean =
+              k == KeyEvent.KEYCODE_DPAD_UP || k == KeyEvent.KEYCODE_DPAD_DOWN ||
+                  k == KeyEvent.KEYCODE_DPAD_LEFT || k == KeyEvent.KEYCODE_DPAD_RIGHT
+
           // Posición predeterminada de cada botón (en dp, a 100 % de tamaño).
+          // key = tecla que se envía; id = identificador de posición (para guardar dónde lo movió el jugador).
           // La cruceta tiene zona de toque ampliada (1.85): entre dos direcciones se pulsan ambas = diagonal.
           private fun definiciones(): List<Def> {
               val ia = Gravity.LEFT or Gravity.BOTTOM
@@ -431,25 +662,29 @@ jobs:
               val iar = Gravity.LEFT or Gravity.TOP
               val dar = Gravity.RIGHT or Gravity.TOP
               val ca = Gravity.CENTER_HORIZONTAL or Gravity.BOTTOM
+              val up = KeyEvent.KEYCODE_DPAD_UP
+              val down = KeyEvent.KEYCODE_DPAD_DOWN
+              val left = KeyEvent.KEYCODE_DPAD_LEFT
+              val right = KeyEvent.KEYCODE_DPAD_RIGHT
               return listOf(
                   // Cruceta
-                  Def("▲", KeyEvent.KEYCODE_DPAD_UP, 56, 56, ia, 62, 0, 0, 138, true, 1.85f),
-                  Def("▼", KeyEvent.KEYCODE_DPAD_DOWN, 56, 56, ia, 62, 0, 0, 26, true, 1.85f),
-                  Def("◀", KeyEvent.KEYCODE_DPAD_LEFT, 56, 56, ia, 6, 0, 0, 82, true, 1.85f),
-                  Def("▶", KeyEvent.KEYCODE_DPAD_RIGHT, 56, 56, ia, 118, 0, 0, 82, true, 1.85f),
-                  // Acción (por posición: A=abajo=Cruz, B=derecha=Círculo)
-                  Def("△", KeyEvent.KEYCODE_BUTTON_Y, 56, 56, da, 0, 0, 62, 138, true, 1f),
-                  Def("✕", KeyEvent.KEYCODE_BUTTON_A, 56, 56, da, 0, 0, 62, 26, true, 1f),
-                  Def("□", KeyEvent.KEYCODE_BUTTON_X, 56, 56, da, 0, 0, 118, 82, true, 1f),
-                  Def("○", KeyEvent.KEYCODE_BUTTON_B, 56, 56, da, 0, 0, 6, 82, true, 1f),
+                  Def("▲", up, up, 56, 56, ia, 62, 0, 0, 138, true, 1.85f),
+                  Def("▼", down, down, 56, 56, ia, 62, 0, 0, 26, true, 1.85f),
+                  Def("◀", left, left, 56, 56, ia, 6, 0, 0, 82, true, 1.85f),
+                  Def("▶", right, right, 56, 56, ia, 118, 0, 0, 82, true, 1.85f),
+                  // Acción: la tecla enviada sale de SALIDA; el id conserva las posiciones guardadas
+                  Def("△", SALIDA[PS_TRIANGULO], KeyEvent.KEYCODE_BUTTON_Y, 56, 56, da, 0, 0, 62, 138, true, 1f),
+                  Def("✕", SALIDA[PS_CRUZ], KeyEvent.KEYCODE_BUTTON_A, 56, 56, da, 0, 0, 62, 26, true, 1f),
+                  Def("□", SALIDA[PS_CUADRADO], KeyEvent.KEYCODE_BUTTON_X, 56, 56, da, 0, 0, 118, 82, true, 1f),
+                  Def("○", SALIDA[PS_CIRCULO], KeyEvent.KEYCODE_BUTTON_B, 56, 56, da, 0, 0, 6, 82, true, 1f),
                   // Gatillos
-                  Def("L2", KeyEvent.KEYCODE_BUTTON_L2, 64, 40, iar, 16, 16, 0, 0, false, 1f),
-                  Def("L1", KeyEvent.KEYCODE_BUTTON_L1, 64, 40, iar, 16, 64, 0, 0, false, 1f),
-                  Def("R2", KeyEvent.KEYCODE_BUTTON_R2, 64, 40, dar, 0, 16, 16, 0, false, 1f),
-                  Def("R1", KeyEvent.KEYCODE_BUTTON_R1, 64, 40, dar, 0, 64, 16, 0, false, 1f),
+                  Def("L2", SALIDA[PS_L2], SALIDA[PS_L2], 64, 40, iar, 16, 16, 0, 0, false, 1f),
+                  Def("L1", SALIDA[PS_L1], SALIDA[PS_L1], 64, 40, iar, 16, 64, 0, 0, false, 1f),
+                  Def("R2", SALIDA[PS_R2], SALIDA[PS_R2], 64, 40, dar, 0, 16, 16, 0, false, 1f),
+                  Def("R1", SALIDA[PS_R1], SALIDA[PS_R1], 64, 40, dar, 0, 64, 16, 0, false, 1f),
                   // Select / Start
-                  Def("SELECT", KeyEvent.KEYCODE_BUTTON_SELECT, 84, 34, ca, -100, 0, 0, 14, false, 1f),
-                  Def("START", KeyEvent.KEYCODE_BUTTON_START, 84, 34, ca, 100, 0, 0, 14, false, 1f)
+                  Def("SELECT", SALIDA[PS_SELECT], SALIDA[PS_SELECT], 84, 34, ca, -100, 0, 0, 14, false, 1f),
+                  Def("START", SALIDA[PS_START], SALIDA[PS_START], 84, 34, ca, 100, 0, 0, 14, false, 1f)
               )
           }
 
@@ -478,6 +713,12 @@ jobs:
               private var startDown = false
               private var selectDown = false
               private var comboUsado = false
+              private var esperandoPs = -1
+              private val botonesMapa = HashMap<Int, Button>()
+              private var joystickView: JoystickView? = null
+              private val ejeDir = BooleanArray(4) // arriba, abajo, izquierda, derecha
+              private var ejeL2 = false
+              private var ejeR2 = false
               private val ejecutor = Executors.newSingleThreadExecutor()
 
               override fun onCreate(savedInstanceState: Bundle?) {
@@ -520,6 +761,7 @@ jobs:
                   startDown = false
                   selectDown = false
                   comboUsado = false
+                  soltarEjes()
                   capaControles?.soltarTodos()
                   guardarMemoryCard()
                   super.onPause()
@@ -1022,15 +1264,28 @@ jobs:
                   )
                   val e = ajustes.tamano / 100f
                   val d = resources.displayMetrics.density
+                  val usarJoystick = ajustes.movimiento == 1
                   for (c in definiciones()) {
-                      val b = PadButton(this, c.label, c.key, ajustes, { a, k -> enviar(a, k) }, c.round, c.hit)
+                      if (usarJoystick && esFlecha(c.key)) continue
+                      val b = PadButton(this, c.label, c.key, c.id, ajustes, { a, k -> enviar(a, k) }, c.round, c.hit)
                       b.editMode = editar
                       val lp = FrameLayout.LayoutParams(dp(c.w * e), dp(c.h * e), c.g)
                       lp.setMargins(dp(c.l * e), dp(c.t * e), dp(c.r * e), dp(c.b * e))
-                      b.translationX = ajustes.dx(c.key) * d
-                      b.translationY = ajustes.dy(c.key) * d
+                      b.translationX = ajustes.dx(c.id) * d
+                      b.translationY = ajustes.dy(c.id) * d
                       capa.addView(b, lp)
                       botones.add(b)
+                  }
+                  if (usarJoystick) {
+                      val j = JoystickView(this, ajustes) { a, k -> enviar(a, k) }
+                      j.editMode = editar
+                      val lp = FrameLayout.LayoutParams(dp(150 * e), dp(150 * e), Gravity.LEFT or Gravity.BOTTOM)
+                      lp.setMargins(dp(15 * e), 0, 0, dp(35 * e))
+                      j.translationX = ajustes.dx(ID_JOY) * d
+                      j.translationY = ajustes.dy(ID_JOY) * d
+                      capa.addView(j, lp)
+                      capa.joystick = j
+                      joystickView = j
                   }
                   traerAlFrente()
               }
@@ -1039,6 +1294,7 @@ jobs:
                   capaControles?.soltarTodos()
                   capaControles?.let { root.removeView(it) }
                   capaControles = null
+                  joystickView = null
                   botones.clear()
               }
 
@@ -1087,6 +1343,24 @@ jobs:
                   if (!ajustes.modoGamepad) {
                       // Controles
                       col.addView(texto(tr("Controls", "Controles"), 16f, true))
+                      col.addView(texto(tr("Movement", "Movimiento"), 14f, true))
+                      val grupoMov = RadioGroup(this)
+                      grupoMov.orientation = RadioGroup.HORIZONTAL
+                      grupoMov.gravity = Gravity.CENTER
+                      val m1 = RadioButton(this)
+                      m1.id = View.generateViewId()
+                      m1.text = tr("Arrows", "Flechas")
+                      val m2 = RadioButton(this)
+                      m2.id = View.generateViewId()
+                      m2.text = "Joystick"
+                      grupoMov.addView(m1)
+                      grupoMov.addView(m2)
+                      grupoMov.check(if (ajustes.movimiento == 1) m2.id else m1.id)
+                      grupoMov.setOnCheckedChangeListener { _, id ->
+                          ajustes.movimiento = if (id == m2.id) 1 else 0
+                          construirControles(enEdicion)
+                      }
+                      col.addView(grupoMov)
                       val tamTxt = texto(tr("Size: ", "Tamaño: ") + ajustes.tamano + "%", 14f)
                       col.addView(tamTxt)
                       val tam = SeekBar(this)
@@ -1112,6 +1386,10 @@ jobs:
                       col.addView(opa)
 
                       col.addView(boton(tr("Move controls", "Mover controles")) { entrarEdicion() })
+                  } else {
+                      col.addView(
+                          boton(tr("Map gamepad buttons", "Mapear botones del gamepad")) { mostrarMapeo() }
+                      )
                   }
                   if (!ajustes.modoGamepad) {
                       col.addView(boton(tr("Reset all", "Restablecer todo")) {
@@ -1135,7 +1413,112 @@ jobs:
                   traerAlFrente()
               }
 
+              // ---------- Mapeo del gamepad ----------
+              private fun nombrePs(ps: Int): String = when (ps) {
+                  PS_CRUZ -> "✕ " + tr("Cross", "Cruz")
+                  PS_CIRCULO -> "○ " + tr("Circle", "Círculo")
+                  PS_CUADRADO -> "□ " + tr("Square", "Cuadrado")
+                  PS_TRIANGULO -> "△ " + tr("Triangle", "Triángulo")
+                  PS_L1 -> "L1"
+                  PS_L2 -> "L2"
+                  PS_R1 -> "R1"
+                  PS_R2 -> "R2"
+                  PS_START -> "START"
+                  else -> "SELECT"
+              }
+
+              private fun nombreTecla(code: Int): String =
+                  KeyEvent.keyCodeToString(code).removePrefix("KEYCODE_")
+
+              private fun textoTecla(ps: Int): String =
+                  if (esperandoPs == ps) tr("Press a button…", "Presiona un botón…")
+                  else nombreTecla(ajustes.teclaMapa(ps))
+
+              private fun refrescarMapa() {
+                  for ((ps, b) in botonesMapa) b.text = textoTecla(ps)
+              }
+
+              // Si la tecla ya la usaba otro botón de PS1, intercambian sus teclas
+              private fun asignar(ps: Int, tecla: Int) {
+                  val previa = ajustes.teclaMapa(ps)
+                  for (otro in PS_IDS) {
+                      if (otro != ps && ajustes.teclaMapa(otro) == tecla) ajustes.ponerMapa(otro, previa)
+                  }
+                  ajustes.ponerMapa(ps, tecla)
+              }
+
+              private fun mostrarMapeo() {
+                  cerrarPanel()
+                  val scroll = ScrollView(this)
+                  scroll.setBackgroundColor(Color.argb(225, 12, 12, 24))
+                  val col = LinearLayout(this)
+                  col.orientation = LinearLayout.VERTICAL
+                  col.setPadding(dp(20), dp(12), dp(20), dp(12))
+                  scroll.addView(col)
+
+                  col.addView(texto(tr("Gamepad mapping", "Mapeo del gamepad"), 20f, true))
+                  col.addView(
+                      texto(
+                          tr(
+                              "Tap a PlayStation button, then press the button on your gamepad.",
+                              "Toca un botón de PlayStation y luego presiona el botón de tu gamepad."
+                          ), 13f, false, Color.LTGRAY
+                      )
+                  )
+                  for (ps in PS_IDS) {
+                      val fila = LinearLayout(this)
+                      fila.orientation = LinearLayout.HORIZONTAL
+                      fila.gravity = Gravity.CENTER_VERTICAL
+                      val etiqueta = texto(nombrePs(ps), 16f, true)
+                      etiqueta.gravity = Gravity.LEFT or Gravity.CENTER_VERTICAL
+                      fila.addView(
+                          etiqueta,
+                          LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                      )
+                      val b = Button(this)
+                      b.isAllCaps = false
+                      b.text = textoTecla(ps)
+                      b.setOnClickListener {
+                          esperandoPs = ps
+                          refrescarMapa()
+                      }
+                      fila.addView(b, LinearLayout.LayoutParams(dp(150), ViewGroup.LayoutParams.WRAP_CONTENT))
+                      botonesMapa[ps] = b
+                      col.addView(fila)
+                  }
+                  col.addView(
+                      texto(
+                          tr(
+                              "The D-pad and left stick always move the character.",
+                              "La cruceta y la palanca izquierda siempre mueven al personaje."
+                          ), 12f, false, Color.GRAY
+                      )
+                  )
+                  col.addView(boton(tr("Reset mapping", "Restablecer mapeo")) {
+                      ajustes.restablecerMapa()
+                      esperandoPs = -1
+                      refrescarMapa()
+                  })
+                  col.addView(boton(tr("Back", "Volver")) {
+                      cerrarPanel()
+                      mostrarAjustes(false)
+                  })
+
+                  root.addView(
+                      scroll,
+                      FrameLayout.LayoutParams(
+                          dp(380),
+                          ViewGroup.LayoutParams.MATCH_PARENT,
+                          Gravity.CENTER_HORIZONTAL
+                      )
+                  )
+                  panel = scroll
+                  traerAlFrente()
+              }
+
               private fun cerrarPanel() {
+                  esperandoPs = -1
+                  botonesMapa.clear()
                   panel?.let { root.removeView(it) }
                   panel = null
               }
@@ -1172,6 +1555,8 @@ jobs:
                       it.editMode = true
                       it.invalidate()
                   }
+                  joystickView?.editMode = true
+                  joystickView?.invalidate()
                   val barra = LinearLayout(this)
                   barra.orientation = LinearLayout.HORIZONTAL
                   barra.gravity = Gravity.CENTER
@@ -1203,46 +1588,145 @@ jobs:
                       it.editMode = false
                       it.invalidate()
                   }
+                  joystickView?.editMode = false
+                  joystickView?.invalidate()
                   mostrarAjustes(false)
               }
 
-              // Mandos físicos. En Modo Gamepad, START + SELECT (en cualquier orden) abre/cierra los ajustes.
+              // ---------- Mando físico ----------
+              private fun esDeMando(event: KeyEvent): Boolean {
+                  val fuente = event.source
+                  if ((fuente and InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD) return true
+                  if ((fuente and InputDevice.SOURCE_DPAD) == InputDevice.SOURCE_DPAD) return true
+                  val d = event.device ?: return false
+                  val ds = d.sources
+                  return (ds and InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD ||
+                      (ds and InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK
+              }
+
+              private fun esDireccion(k: Int): Boolean = esFlecha(k)
+
+              // En Modo Gamepad, START + SELECT (en cualquier orden) abre/cierra los ajustes.
               override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-                  val v = retroView
-                  // Comparar con == (no != 0): SOURCE_GAMEPAD comparte un bit con SOURCE_KEYBOARD
-                  val esMando = (event.source and InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD ||
-                      (event.source and InputDevice.SOURCE_DPAD) == InputDevice.SOURCE_DPAD
-                  val esVolumen = event.keyCode == KeyEvent.KEYCODE_VOLUME_UP ||
-                      event.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN ||
-                      event.keyCode == KeyEvent.KEYCODE_VOLUME_MUTE
-                  if (v != null && esMando && !esVolumen && event.keyCode != KeyEvent.KEYCODE_BACK &&
-                      (event.action == KeyEvent.ACTION_DOWN || event.action == KeyEvent.ACTION_UP)
+                  val k = event.keyCode
+                  val accion = event.action
+                  val esVolumen = k == KeyEvent.KEYCODE_VOLUME_UP ||
+                      k == KeyEvent.KEYCODE_VOLUME_DOWN ||
+                      k == KeyEvent.KEYCODE_VOLUME_MUTE
+                  if (esVolumen || k == KeyEvent.KEYCODE_BACK ||
+                      (accion != KeyEvent.ACTION_DOWN && accion != KeyEvent.ACTION_UP)
                   ) {
-                      val k = event.keyCode
-                      val abajo = event.action == KeyEvent.ACTION_DOWN
-                      if (k == KeyEvent.KEYCODE_BUTTON_START || k == KeyEvent.KEYCODE_BUTTON_SELECT) {
-                          if (k == KeyEvent.KEYCODE_BUTTON_START) startDown = abajo else selectDown = abajo
-                          if (ajustes.modoGamepad && startDown && selectDown && !comboUsado) {
-                              comboUsado = true
-                              // Soltar ambos botones en el juego para que no se queden pulsados
-                              v.sendKeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_BUTTON_START, 0)
-                              v.sendKeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_BUTTON_SELECT, 0)
-                              if (enEdicion) {
-                                  // nada: en Modo Gamepad no hay edición de controles
-                              } else if (panel != null) {
-                                  cerrarAjustes()
-                              } else {
-                                  mostrarAjustes()
-                              }
-                              return true
-                          }
-                          if (!startDown && !selectDown) comboUsado = false
-                          if (comboUsado) return true // ignorar hasta soltar ambos
+                      return super.dispatchKeyEvent(event)
+                  }
+                  // Esperando la tecla para el mapeo
+                  if (esperandoPs >= 0) {
+                      if (accion == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                          asignar(esperandoPs, k)
+                          esperandoPs = -1
+                          refrescarMapa()
                       }
-                      v.sendKeyEvent(event.action, k, 0)
                       return true
                   }
-                  return super.dispatchKeyEvent(event)
+                  val v = retroView ?: return super.dispatchKeyEvent(event)
+                  var ps = -1
+                  for (id in PS_IDS) {
+                      if (ajustes.teclaMapa(id) == k) {
+                          ps = id
+                          break
+                      }
+                  }
+                  if (ps < 0 && !esDeMando(event)) return super.dispatchKeyEvent(event)
+                  val abajo = accion == KeyEvent.ACTION_DOWN
+                  if (abajo && event.repeatCount > 0) return true
+                  if (ps == PS_START) startDown = abajo
+                  if (ps == PS_SELECT) selectDown = abajo
+                  if (ps == PS_START || ps == PS_SELECT) {
+                      if (ajustes.modoGamepad && startDown && selectDown && !comboUsado) {
+                          comboUsado = true
+                          // Soltar ambos botones en el juego para que no se queden pulsados
+                          v.sendKeyEvent(KeyEvent.ACTION_UP, SALIDA[PS_START], 0)
+                          v.sendKeyEvent(KeyEvent.ACTION_UP, SALIDA[PS_SELECT], 0)
+                          if (!enEdicion) {
+                              if (panel != null) cerrarAjustes() else mostrarAjustes()
+                          }
+                          return true
+                      }
+                      if (!startDown && !selectDown) comboUsado = false
+                      if (comboUsado) return true // ignorar hasta soltar ambos
+                  }
+                  val salida = if (ps >= 0) SALIDA[ps] else if (esDireccion(k)) k else return true
+                  v.sendKeyEvent(accion, salida, 0)
+                  return true
+              }
+
+              // Muchos mandos mandan la cruceta (HAT), la palanca y los gatillos como ejes, no como teclas
+              override fun dispatchGenericMotionEvent(ev: MotionEvent): Boolean {
+                  val v = retroView
+                  if (v != null && ev.action == MotionEvent.ACTION_MOVE &&
+                      (ev.source and InputDevice.SOURCE_CLASS_JOYSTICK) != 0
+                  ) {
+                      procesarEjes(ev, v)
+                      return true
+                  }
+                  return super.dispatchGenericMotionEvent(ev)
+              }
+
+              private fun cambiarEje(v: GLRetroView, i: Int, estado: Boolean) {
+                  if (ejeDir[i] == estado) return
+                  ejeDir[i] = estado
+                  val tecla = when (i) {
+                      0 -> KeyEvent.KEYCODE_DPAD_UP
+                      1 -> KeyEvent.KEYCODE_DPAD_DOWN
+                      2 -> KeyEvent.KEYCODE_DPAD_LEFT
+                      else -> KeyEvent.KEYCODE_DPAD_RIGHT
+                  }
+                  v.sendKeyEvent(if (estado) KeyEvent.ACTION_DOWN else KeyEvent.ACTION_UP, tecla, 0)
+              }
+
+              private fun procesarEjes(ev: MotionEvent, v: GLRetroView) {
+                  val hx = ev.getAxisValue(MotionEvent.AXIS_HAT_X)
+                  val hy = ev.getAxisValue(MotionEvent.AXIS_HAT_Y)
+                  val sx = ev.getAxisValue(MotionEvent.AXIS_X)
+                  val sy = ev.getAxisValue(MotionEvent.AXIS_Y)
+                  var arr = hy < -0.5f
+                  var aba = hy > 0.5f
+                  var izq = hx < -0.5f
+                  var der = hx > 0.5f
+                  if (hypot(sx, sy) > 0.5f) {
+                      if (abs(sx) > abs(sy) * 0.4142f) {
+                          if (sx < 0) izq = true else der = true
+                      }
+                      if (abs(sy) > abs(sx) * 0.4142f) {
+                          if (sy < 0) arr = true else aba = true
+                      }
+                  }
+                  cambiarEje(v, 0, arr)
+                  cambiarEje(v, 1, aba)
+                  cambiarEje(v, 2, izq)
+                  cambiarEje(v, 3, der)
+                  val l2 = max(ev.getAxisValue(MotionEvent.AXIS_LTRIGGER), ev.getAxisValue(MotionEvent.AXIS_BRAKE)) > 0.5f
+                  val r2 = max(ev.getAxisValue(MotionEvent.AXIS_RTRIGGER), ev.getAxisValue(MotionEvent.AXIS_GAS)) > 0.5f
+                  if (l2 != ejeL2) {
+                      ejeL2 = l2
+                      v.sendKeyEvent(if (l2) KeyEvent.ACTION_DOWN else KeyEvent.ACTION_UP, SALIDA[PS_L2], 0)
+                  }
+                  if (r2 != ejeR2) {
+                      ejeR2 = r2
+                      v.sendKeyEvent(if (r2) KeyEvent.ACTION_DOWN else KeyEvent.ACTION_UP, SALIDA[PS_R2], 0)
+                  }
+              }
+
+              private fun soltarEjes() {
+                  val v = retroView ?: return
+                  for (i in 0 until 4) cambiarEje(v, i, false)
+                  if (ejeL2) {
+                      ejeL2 = false
+                      v.sendKeyEvent(KeyEvent.ACTION_UP, SALIDA[PS_L2], 0)
+                  }
+                  if (ejeR2) {
+                      ejeR2 = false
+                      v.sendKeyEvent(KeyEvent.ACTION_UP, SALIDA[PS_R2], 0)
+                  }
               }
           }
           EOF
